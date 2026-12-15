@@ -2,8 +2,11 @@ local next = next
 local setmetatable = setmetatable
 local getmetatable = getmetatable
 local type = type
+local tostring = tostring
 local table = table
 local tointeger = math.tointeger
+
+local MAX_BSON_DEPTH = 64
 
 local orm = {}
 local _new_doc = nil
@@ -429,15 +432,111 @@ local function _collect_mongo(doc, set_map, unset_map, path_array, depth)
     end
 end
 
-function orm.commit_mongo(doc)
+-- 导出独立、无元表、BSON 安全的普通 Lua 数据（整数键 map 转为字符串键，校验数组无空洞与嵌套深度）
+local function export_bson(doc, path, depth)
+    assert(depth <= MAX_BSON_DEPTH, "BSON nesting depth exceeds maximum limit at " .. path)
+    local schema_type = doc.__schema.type
+    local stage = doc.__stage
+
+    if schema_type == "array" then
+        local count = 0
+        local max_idx = 0
+        for k in pairs(stage) do
+            local iv = type(k) == "number" and tointeger(k) or nil
+            assert(iv ~= nil and iv >= 1, "invalid array index at " .. path)
+            count = count + 1
+            if iv > max_idx then
+                max_idx = iv
+            end
+        end
+        assert(
+            count == max_idx,
+            string.format("sparse array (hole) detected at '%s' (count=%d, max=%d)", path, count, max_idx)
+        )
+        local out = {}
+        for i = 1, count do
+            local v = stage[i]
+            if getmetatable(v) == ormdoc_type then
+                out[i] = export_bson(v, string.format("%s[%d]", path, i), depth + 1)
+            else
+                out[i] = v
+            end
+        end
+        return out
+    end
+
+    local is_map = schema_type == "map"
+    local out = {}
+    for k, v in pairs(stage) do
+        local str_k = is_map and tostring(k) or k
+        assert(out[str_k] == nil, "bson key collision: " .. tostring(str_k))
+        if getmetatable(v) == ormdoc_type then
+            local child_path = path == "" and str_k or (path .. "." .. str_k)
+            out[str_k] = export_bson(v, child_path, depth + 1)
+        else
+            out[str_k] = v
+        end
+    end
+    return out
+end
+
+function orm.export(doc)
     assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    return export_bson(doc, "", 1)
+end
+
+-- plain 模式只读采集：独立普通表快照、整数键 map 转字符串、空容器显式落库、数组整值替换
+local function _collect_mongo_plain(doc, set_map, unset_map, path_array, depth)
+    assert(depth <= MAX_BSON_DEPTH, "BSON nesting depth exceeds maximum limit")
+    local changed_keys = doc.__changed_keys
+    local stage = doc.__stage
+    local is_map = doc.__schema.type == "map"
+
+    for k in next, changed_keys do
+        path_array[depth] = is_map and tostring(k) or k
+        local key = table.concat(path_array, ".", 1, depth)
+        local v = stage[k]
+        if v == nil then
+            unset_map[key] = true
+        elseif getmetatable(v) == ormdoc_type then
+            set_map[key] = export_bson(v, key, depth + 1)
+        else
+            set_map[key] = v
+        end
+        path_array[depth] = nil
+    end
+
+    for k, v in pairs(stage) do
+        if not changed_keys[k] and getmetatable(v) == ormdoc_type and v.__dirty then
+            path_array[depth] = is_map and tostring(k) or k
+            if v.__schema.type == "array" or v.__all_dirty then
+                local key = table.concat(path_array, ".", 1, depth)
+                set_map[key] = export_bson(v, key, depth + 1)
+            else
+                _collect_mongo_plain(v, set_map, unset_map, path_array, depth + 1)
+            end
+            path_array[depth] = nil
+        end
+    end
+end
+
+function orm.commit_mongo(doc, opts)
+    assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    local plain = type(opts) == "table" and opts.plain == true
+    if plain then
+        assert(doc.__schema.type ~= "array", "commit_mongo root cannot be an array")
+    end
     if not doc.__dirty then
         return false, {}
     end
 
     local set_map = {}
     local unset_map = {}
-    _collect_mongo(doc, set_map, unset_map, {}, 1)
+    if plain then
+        _collect_mongo_plain(doc, set_map, unset_map, {}, 1)
+    else
+        _collect_mongo(doc, set_map, unset_map, {}, 1)
+    end
 
     local result = {}
     if next(set_map) ~= nil then
@@ -448,7 +547,11 @@ function orm.commit_mongo(doc)
     end
 
     -- 第二阶段：采集无误后再统一清脏
-    _clear_dirty_zero_copy(doc)
+    if plain then
+        _clear_dirty_marked(doc)
+    else
+        _clear_dirty_zero_copy(doc)
+    end
 
     if next(result) == nil then
         return false, {}

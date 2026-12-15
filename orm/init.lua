@@ -3,6 +3,7 @@ local setmetatable = setmetatable
 local getmetatable = getmetatable
 local type = type
 local table = table
+local tointeger = math.tointeger
 
 local orm = {}
 local _new_doc = nil
@@ -56,14 +57,16 @@ local function doc_change_value(doc, k, v)
         doc.__schema:_check_kv(k, v.__schema)
     elseif v ~= nil then
         doc.__schema:_check_kv(k, v)
+        local field_schema = doc.__schema[k]
+        if field_schema and field_schema.type == "integer" then
+            v = tointeger(v)
+        end
     end
     if v ~= doc[k] then
         doc.__changed_keys[k] = true -- mark changed (even nil)
         local lv = doc.__stage[k]
-        if v == nil then
-            if getmetatable(lv) == ormdoc_type then
-                lv.__parent = false -- remove old value's parent
-            end
+        if getmetatable(lv) == ormdoc_type then
+            lv.__parent = false -- remove old value's parent
         end
         doc.__stage[k] = v -- current value
         mark_dirty(doc)
@@ -71,10 +74,17 @@ local function doc_change_value(doc, k, v)
 end
 
 local function doc_change_recursively(doc, k, v)
+    if v == doc.__stage[k] then
+        return
+    end
     local schema = doc.__schema[k]
+    if not schema or not schema._parse_k then
+        doc.__schema:_check_kv(k, v)
+    end
     local lv
     if getmetatable(v) == ormdoc_type then
         assert(not v.__parent, "non-root nodes cannot be assigned to other objects")
+        doc.__schema:_check_kv(k, v.__schema)
         lv = v
     else
         lv = _new_doc(schema, v)
@@ -132,8 +142,12 @@ local function doc_insert(doc, index, v)
     end
 
     for i = len, index, -1 do
-        doc[i].__parent = false
-        doc[i + 1] = doc[i]
+        local elem = doc.__stage[i]
+        doc.__stage[i] = nil
+        if getmetatable(elem) == ormdoc_type then
+            elem.__parent = false
+        end
+        doc[i + 1] = elem
     end
     doc[index] = v
 end
@@ -141,16 +155,24 @@ end
 -- refer to table.remove()
 local function doc_remove(doc, index)
     local len = doc_len(doc)
+    if len == 0 then
+        return nil
+    end
     index = index or len
 
     local v = doc[index]
     doc[index] = nil -- trig a clone of doc._lastversion[index] in doc_change()
 
     for i = index + 1, len do
-        doc[i].__parent = false
-        doc[i - 1] = doc[i]
+        local elem = doc.__stage[i]
+        doc.__stage[i] = nil
+        if getmetatable(elem) == ormdoc_type then
+            elem.__parent = false
+        end
+        doc[i - 1] = elem
     end
-    doc[len] = nil
+    doc.__changed_keys[len] = true
+    mark_dirty(doc)
 
     return v
 end
@@ -307,7 +329,24 @@ local function _clear_dirty(doc, watched)
     doc.__changed_keys = {}
     for _, v in pairs(doc) do
         if getmetatable(v) == ormdoc_type then
-            _clear_dirty(v)
+            _clear_dirty(v, watched)
+        end
+    end
+end
+
+local function _clear_dirty_marked(doc, watched)
+    watched = watched or {}
+    if watched[doc] then
+        error("why orm has circular reference")
+        return
+    end
+    watched[doc] = true
+    doc.__dirty = false
+    doc.__all_dirty = false
+    doc.__changed_keys = {}
+    for _, v in pairs(doc.__stage) do
+        if getmetatable(v) == ormdoc_type and (v.__dirty or v.__all_dirty) then
+            _clear_dirty_marked(v, watched)
         end
     end
 end
@@ -318,6 +357,11 @@ function orm.new(schema, init)
     return doc
 end
 
+function orm.clear_dirty(doc)
+    assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    _clear_dirty_marked(doc)
+end
+
 function orm.check_type(doc)
     if type(doc) ~= "table" then
         return false
@@ -326,124 +370,90 @@ function orm.check_type(doc)
     return mt == ormdoc_type
 end
 
-local function unset_all_dirty(tab, visited)
-    if not visited then
-        visited = {}
-    end
-
-    if visited[tab] then
+local function _clear_dirty_zero_copy(doc, visited)
+    visited = visited or {}
+    if visited[doc] then
         return
     end
+    visited[doc] = true
 
-    visited[tab] = true
+    local changed_keys = doc.__changed_keys
+    local stage = doc.__stage
+    doc.__dirty = false
+    doc.__changed_keys = {}
 
-    tab.__all_dirty = false
-    for k, v in pairs(tab) do
+    for k, v in pairs(stage) do
         if getmetatable(v) == ormdoc_type then
-            unset_all_dirty(v, visited)
+            if v.__dirty then
+                _clear_dirty_marked(v, visited)
+            elseif changed_keys[k] and not is_skip_next(doc, v) then
+                _clear_dirty_marked(v, visited)
+            end
         end
     end
 end
 
-local function _commit_mongo(doc, result, path_array, depth)
-    doc.__dirty = false
+-- 第一阶段只读采集，异常时不破坏任何脏标记，保持原零拷贝引用语义
+local function _collect_mongo(doc, set_map, unset_map, path_array, depth)
     local changed_keys = doc.__changed_keys
     local stage = doc.__stage
-    local dirty = false
+    local is_array = doc.__schema.type == "array"
 
-    path_array = path_array or {}
-    depth = depth or 1
-
-    if next(changed_keys) ~= nil then
-        dirty = true
-        for k in next, changed_keys do
-            local v = stage[k]
-            changed_keys[k] = nil
-            if result then
-                if doc.__schema.type == "array" then
-                    path_array[depth] = k - 1
-                else
-                    path_array[depth] = k
-                end
-
-                local key = table.concat(path_array, ".", 1, depth)
-                path_array[depth] = nil
-
-                if v == nil then
-                    result["$unset"][key] = true
-                else
-                    if not is_skip_next(doc, v) then
-                        result["$set"][key] = v
-                    end
-                end
-                result._n = result._n + 1
-            end
+    for k in next, changed_keys do
+        path_array[depth] = is_array and (k - 1) or k
+        local key = table.concat(path_array, ".", 1, depth)
+        path_array[depth] = nil
+        local v = stage[k]
+        if v == nil then
+            unset_map[key] = true
+        elseif not is_skip_next(doc, v) then
+            set_map[key] = v
         end
     end
 
     for k, v in pairs(stage) do
-        if getmetatable(v) == ormdoc_type and v.__dirty then
-            if doc.__schema.type == "array" then
-                path_array[depth] = k - 1
-            else
-                path_array[depth] = k
-            end
-
-            if result then
-                local change
-                if v.__all_dirty then
-                    change = _commit_mongo(v, nil, path_array, depth + 1)
-                else
-                    local n = result._n
-                    _commit_mongo(v, result, path_array, depth + 1)
-                    if n ~= result._n then
-                        change = true
+        if not changed_keys[k] and getmetatable(v) == ormdoc_type and v.__dirty then
+            path_array[depth] = is_array and (k - 1) or k
+            if v.__all_dirty then
+                if not is_skip_next(doc, v) then
+                    local key = table.concat(path_array, ".", 1, depth)
+                    if set_map[key] == nil then
+                        set_map[key] = v
                     end
                 end
-
-                if change then
-                    if v.__all_dirty then
-                        local key = table.concat(path_array, ".", 1, depth)
-                        if result["$set"][key] == nil then
-                            if not is_skip_next(doc, v) then
-                                result["$set"][key] = v
-                                result._n = result._n + 1
-                            end
-                        end
-                    end
-                    dirty = true
-                end
-                unset_all_dirty(v)
             else
-                local change = _commit_mongo(v, nil, path_array, depth + 1)
-                dirty = dirty or change
+                _collect_mongo(v, set_map, unset_map, path_array, depth + 1)
             end
-
-            path_array[depth] = nil -- 统一在循环末尾清理路径
+            path_array[depth] = nil
         end
     end
-    return dirty
 end
 
 function orm.commit_mongo(doc)
-    local result = {
-        ["$set"] = {},
-        ["$unset"] = {},
-        _n = 0,
-    }
-    _commit_mongo(doc, result)
-    result._n = nil
-    if next(result["$set"]) == nil then
-        result["$set"] = nil
+    assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    if not doc.__dirty then
+        return false, {}
     end
-    if next(result["$unset"]) == nil then
-        result["$unset"] = nil
+
+    local set_map = {}
+    local unset_map = {}
+    _collect_mongo(doc, set_map, unset_map, {}, 1)
+
+    local result = {}
+    if next(set_map) ~= nil then
+        result["$set"] = set_map
     end
-    local is_dirty = true
+    if next(unset_map) ~= nil then
+        result["$unset"] = unset_map
+    end
+
+    -- 第二阶段：采集无误后再统一清脏
+    _clear_dirty_zero_copy(doc)
+
     if next(result) == nil then
-        is_dirty = false
+        return false, {}
     end
-    return is_dirty, result
+    return true, result
 end
 
 function orm.is_dirty(doc)
@@ -476,6 +486,11 @@ function orm.reload_schema(old_schema, new_schema)
             setmetatable(schema_obj, getmetatable(new_schema_obj))
         else
             old_schema[schema_name] = nil
+        end
+    end
+    for schema_name, new_schema_obj in pairs(new_schema) do
+        if old_schema[schema_name] == nil then
+            old_schema[schema_name] = new_schema_obj
         end
     end
 end

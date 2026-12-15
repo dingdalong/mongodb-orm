@@ -152,101 +152,112 @@ function ProtoParser:resolve_type(typename, prefix)
     return typename
 end
 
--- 解析单个字段
-function ProtoParser:parse_field(line, prefix)
-    line = remove_line_comments(line)
-    line = trim(line)
-    
-    if line == "" or line == "}" then
+local UNSUPPORTED_KEYWORDS = {
+    required = true,
+    oneof = true,
+    enum = true,
+    extend = true,
+    extensions = true,
+    reserved = true,
+    group = true,
+    option = true,
+}
+
+-- 解析单个分号分隔的字段语句，未支持或非法语法显式报错（禁止静默忽略）
+function ProtoParser:parse_field(stmt, prefix)
+    stmt = trim(stmt)
+    if stmt == "" then
         return nil
     end
-    
+
+    -- 支持 proto3 explicit presence: optional Type name = tag
+    local normalized = stmt:gsub("^optional%s+", "")
     local field = {}
-    
-    -- 解析 map 类型: map<KeyType, ValueType> name = tag;
-    local key_type, value_type, name = line:match("^map%s*<%s*([%w_]+)%s*,%s*([%w_]+)%s*>%s+([%w_]+)%s*=")
+
+    -- 解析 map 类型: map<KeyType, ValueType> name = tag
+    local key_type, value_type, name = normalized:match("^map%s*<%s*([%w_]+)%s*,%s*([%w_]+)%s*>%s+([%w_]+)%s*=%s*%d+$")
     if key_type then
+        assert(name:sub(1, 2) ~= "__", "reserved orm field prefix '__' in " .. prefix .. ": " .. name)
         field.name = name
         field.is_map = true
         field.key_type = self:resolve_type(key_type, prefix)
         field.value_type = self:resolve_type(value_type, prefix)
         return field
     end
-    
-    -- 解析 repeated 类型: repeated Type name = tag;
-    local repeated_type, repeated_name = line:match("^repeated%s+([%w_]+)%s+([%w_]+)%s*=")
+
+    -- 解析 repeated 类型: repeated Type name = tag
+    local repeated_type, repeated_name = normalized:match("^repeated%s+([%w_]+)%s+([%w_]+)%s*=%s*%d+$")
     if repeated_type then
+        assert(not UNSUPPORTED_KEYWORDS[repeated_type], "unsupported proto field in " .. prefix .. ": " .. stmt)
+        assert(repeated_name:sub(1, 2) ~= "__", "reserved orm field prefix '__' in " .. prefix .. ": " .. repeated_name)
         field.name = repeated_name
         field.is_array = true
         field.item_type = self:resolve_type(repeated_type, prefix)
         return field
     end
-    
-    -- 解析普通字段: Type name = tag;
-    local field_type, field_name = line:match("^([%w_]+)%s+([%w_]+)%s*=")
-    if field_type then
+
+    -- 解析普通字段: Type name = tag
+    local field_type, field_name = normalized:match("^([%w_]+)%s+([%w_]+)%s*=%s*%d+$")
+    if field_type and not UNSUPPORTED_KEYWORDS[field_type] then
+        assert(field_name:sub(1, 2) ~= "__", "reserved orm field prefix '__' in " .. prefix .. ": " .. field_name)
         field.name = field_name
         field.field_type = self:resolve_type(field_type, prefix)
         return field
     end
-    
-    return nil
+
+    error("unsupported or invalid proto statement in " .. prefix .. ": " .. stmt)
 end
 
--- 解析 message 块（支持嵌套）
+-- 解析 message 块（支持嵌套 message、同行多字段与未支持结构显式报错）
 function ProtoParser:parse_message_block(content, start_pos, prefix)
     local fields = {}
     local pos = start_pos
-    local brace_count = 1
-    local line_start = start_pos
-    
-    while pos <= #content and brace_count > 0 do
+    local stmt_start = start_pos
+
+    while pos <= #content do
         local char = content:sub(pos, pos)
-        
+
         if char == "{" then
-            brace_count = brace_count + 1
-        elseif char == "}" then
-            brace_count = brace_count - 1
-        elseif char == "\n" then
-            local line = content:sub(line_start, pos - 1)
-            line = remove_line_comments(line)
-            line = trim(line)
-            
-            -- 检查是否是嵌套 message
-            local nested_name = line:match("^message%s+([%w_]+)%s*{?")
+            local header = trim(content:sub(stmt_start, pos - 1))
+            local nested_name = header:match("^message%s+([%w_]+)$")
             if nested_name then
                 local nested_prefix = prefix .. "_" .. nested_name
-                -- 找到嵌套 message 的开始位置
-                local nested_start = content:find("{", pos - #line)
-                if nested_start then
-                    local nested_fields, nested_end = self:parse_message_block(content, nested_start + 1, nested_prefix)
-                    self.messages[nested_prefix] = nested_fields
-                    pos = nested_end
-                    brace_count = brace_count - 1  -- 嵌套 message 的 } 已被消费
-                end
+                local nested_fields, nested_end = self:parse_message_block(content, pos + 1, nested_prefix)
+                self.messages[nested_prefix] = nested_fields
+                pos = nested_end
+                stmt_start = pos
             else
-                -- 解析普通字段
-                local field = self:parse_field(line, prefix)
-                if field then
-                    table.insert(fields, field)
-                end
+                error("unsupported proto block in " .. prefix .. ": " .. header)
             end
-            line_start = pos + 1
+        elseif char == ";" then
+            local stmt = trim(content:sub(stmt_start, pos - 1))
+            local field = self:parse_field(stmt, prefix)
+            if field then
+                table.insert(fields, field)
+            end
+            pos = pos + 1
+            stmt_start = pos
+        elseif char == "}" then
+            local trailing = trim(content:sub(stmt_start, pos - 1))
+            if trailing ~= "" then
+                error("invalid or unterminated proto statement in " .. prefix .. ": " .. trailing)
+            end
+            return fields, pos + 1
+        else
+            pos = pos + 1
         end
-        
-        pos = pos + 1
     end
-    
-    -- 处理最后一行（如果没有换行符）
-    if line_start < pos then
-        local line = content:sub(line_start, pos - 1)
-        local field = self:parse_field(line, prefix)
-        if field then
-            table.insert(fields, field)
-        end
+
+    error("unclosed message block: " .. prefix)
+end
+
+-- 逐行移除 // 行注释（保留引号内字符串内容）
+local function strip_all_line_comments(content)
+    local lines = {}
+    for line in (content .. "\n"):gmatch("([^\n]*)\n") do
+        lines[#lines + 1] = remove_line_comments(line)
     end
-    
-    return fields, pos
+    return table.concat(lines, "\n")
 end
 
 -- 解析单个 proto 文件
@@ -260,14 +271,19 @@ function ProtoParser:parse_file(filepath, base_dir)
     
     local content = read_file(filepath)
     
-    -- 移除块注释
+    -- 移除块注释与行注释
     content = remove_block_comments(content)
+    content = strip_all_line_comments(content)
     
     -- 获取文件目录（用于解析 import）
     local file_dir = get_directory(filepath)
     
-    -- 解析 import 语句
-    for import_file in content:gmatch('import%s+"([^"]+)"') do
+    -- 解析 import / import public 语句
+    for import_stmt in content:gmatch('import%s+([^;]+);') do
+        local import_file = import_stmt:match('^"([^"]+)"$') or import_stmt:match('^public%s+"([^"]+)"$')
+        if not import_file then
+            error("unsupported import statement in " .. filepath .. ": import " .. import_stmt)
+        end
         local import_path = normalize_path((base_dir or file_dir) .. import_file)
         self:parse_file(import_path, base_dir or file_dir)
     end
@@ -374,8 +390,7 @@ local proto_files = scan_proto_files(proto_dir)
 
 -- 检查是否找到 proto 文件
 if #proto_files == 0 then
-    print("No .proto files found in directory: " .. proto_dir)
-    return
+    error("No .proto files found in directory: " .. proto_dir)
 end
 
 table.sort(proto_files)
@@ -407,8 +422,7 @@ local outfile = io.open(outfilename, "w")
 
 -- 检查文件是否成功打开
 if not outfile then
-    print("Cannot open file: " .. outfilename)
-    return
+    error("Cannot open file: " .. outfilename)
 end
 
 local fmt_file_header = sformat(

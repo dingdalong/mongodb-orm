@@ -236,4 +236,80 @@ describe("ORM bugfixes", function()
 
         assert.is_false(orm.is_dirty(person))
     end)
+
+    it("proto2lua 正确解析同行多字段、optional 与 import public，且拒绝未支持语法和 __ 保留前缀", function()
+        local tmp_dir = os.tmpname()
+        os.remove(tmp_dir)
+        assert(os.execute(string.format('mkdir -p "%s"', tmp_dir)))
+        finally(function()
+            os.execute(string.format('rm -rf "%s"', tmp_dir))
+        end)
+
+        -- 1. 合法 proto：同行多字段 + optional + import public + 嵌套 message
+        local f_sub = assert(io.open(tmp_dir .. "/sub.proto", "w"))
+        f_sub:write([[
+syntax = "proto3";
+message Sub {
+    int32 id = 1; int32 count = 2;
+    optional string text = 3;
+}
+]])
+        f_sub:close()
+
+        local f_main = assert(io.open(tmp_dir .. "/main.proto", "w"))
+        f_main:write([[
+syntax = "proto3";
+import public "sub.proto";
+message Root {
+    Sub sub = 1;
+    map<int64, Sub> items = 2;
+    repeated int32 slots = 3;
+}
+]])
+        f_main:close()
+
+        local out_ok = tmp_dir .. "/ok_define.lua"
+        assert(os.execute(string.format('lua tools/proto2lua.lua "%s" "%s" >/dev/null 2>&1', out_ok, tmp_dir)))
+        local def = assert(loadfile(out_ok, "t"))()
+        assert.equals("integer", def.Sub.id.type)
+        assert.equals("integer", def.Sub.count.type)
+        assert.equals("string", def.Sub.text.type)
+        assert.equals("map", def.Root.items.type)
+        assert.equals("array", def.Root.slots.type)
+
+        -- 2. 未支持 oneof / 未知语法 / __ 保留前缀字段必须显式报错，绝不静默忽略
+        local bad_cases = {
+            [[
+syntax = "proto3";
+message BadOneof {
+    oneof choice { int32 a = 1; string b = 2; }
+}
+]],
+            [[
+syntax = "proto3";
+message BadReservedPrefix {
+    int32 __dirty = 1;
+}
+]],
+            [[
+syntax = "proto3";
+message BadField {
+    reserved 1, 2;
+}
+]],
+        }
+        for idx, proto_src in ipairs(bad_cases) do
+            local bad_dir = tmp_dir .. "/bad_" .. idx
+            assert(os.execute(string.format('mkdir -p "%s"', bad_dir)))
+            local fb = assert(io.open(bad_dir .. "/bad.proto", "w"))
+            fb:write(proto_src)
+            fb:close()
+            local ok_run = os.execute(string.format(
+                'lua tools/proto2lua.lua "%s/out.lua" "%s" >/dev/null 2>&1',
+                bad_dir,
+                bad_dir
+            ))
+            assert.is_falsy(ok_run, "应拒绝非法 proto case #" .. idx)
+        end
+    end)
 end)

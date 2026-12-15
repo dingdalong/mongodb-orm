@@ -5,8 +5,18 @@ local type = type
 local tostring = tostring
 local table = table
 local tointeger = math.tointeger
+local mhuge = math.huge
+local utf8_len = utf8 and utf8.len or nil
 
 local MAX_BSON_DEPTH = 64
+
+-- 内部元数据使用私有 table 键，彻底与字符串/整数业务键隔离，避免 map["__dirty"] 等写入绕过 __newindex
+local K_DIRTY = {}
+local K_ALL_DIRTY = {}
+local K_PARENT = {}
+local K_CHANGED_KEYS = {}
+local K_STAGE = {}
+local K_SCHEMA = {}
 
 local orm = {}
 local _new_doc = nil
@@ -18,89 +28,117 @@ local ormdoc_type = setmetatable({}, {
 })
 
 local function doc_len(doc)
-    return #doc.__stage
+    return #doc[K_STAGE]
 end
 
 local function doc_next(doc, k)
-    return next(doc.__stage, k)
+    return next(doc[K_STAGE], k)
 end
 
 local function doc_pairs(doc)
-    return pairs(doc.__stage)
+    return pairs(doc[K_STAGE])
 end
 
 local function doc_ipairs(doc)
-    return ipairs(doc.__stage)
+    return ipairs(doc[K_STAGE])
 end
 
 local function doc_unpack(doc, i, j)
-    return table.unpack(doc.__stage, i, j)
+    return table.unpack(doc[K_STAGE], i, j)
 end
 
 local function doc_concat(doc, sep, i, j)
-    return table.concat(doc.__stage, sep, i, j)
+    return table.concat(doc[K_STAGE], sep, i, j)
 end
 
 local function mark_dirty(doc)
-    if not doc.__dirty then
-        doc.__dirty = true
-        local parent = doc.__parent
+    if not doc[K_DIRTY] then
+        doc[K_DIRTY] = true
+        local parent = doc[K_PARENT]
         while parent do
-            if parent.__dirty then
+            if parent[K_DIRTY] then
                 break
             end
-            parent.__dirty = true
-            parent = parent.__parent
+            parent[K_DIRTY] = true
+            parent = parent[K_PARENT]
         end
+    end
+end
+
+local function check_bson_key(k, path)
+    assert(type(k) == "string" and k ~= "", "invalid bson key at " .. path)
+    assert(k:sub(1, 2) ~= "__", "reserved orm key prefix '__' at " .. path)
+    assert(k:byte(1) ~= 36, "unsafe bson key starting with '$' at " .. path)
+    assert(not k:find(".", 1, true), "unsafe bson key containing '.' at " .. path)
+    assert(not k:find("\0", 1, true), "unsafe bson key containing NUL at " .. path)
+    assert(not utf8_len or utf8_len(k) ~= nil, "invalid utf8 bson key at " .. path)
+end
+
+local function check_bson_scalar(v, path)
+    local vt = type(v)
+    if vt == "number" then
+        assert(v == v and v ~= mhuge and v ~= -mhuge, "non-finite number at " .. path)
+    elseif vt == "string" then
+        assert(not v:find("\0", 1, true), "unsafe bson string containing NUL at " .. path)
+        assert(not utf8_len or utf8_len(v) ~= nil, "invalid utf8 string at " .. path)
+    elseif vt ~= "boolean" then
+        error("unsupported bson value type " .. vt .. " at " .. path)
     end
 end
 
 local function doc_change_value(doc, k, v)
     if getmetatable(v) == ormdoc_type then
-        doc.__schema:_check_kv(k, v.__schema)
+        doc[K_SCHEMA]:_check_kv(k, v[K_SCHEMA])
     elseif v ~= nil then
-        doc.__schema:_check_kv(k, v)
-        local field_schema = doc.__schema[k]
+        doc[K_SCHEMA]:_check_kv(k, v)
+        check_bson_scalar(v, tostring(k))
+        local field_schema = doc[K_SCHEMA][k]
         if field_schema and field_schema.type == "integer" then
             v = tointeger(v)
         end
     end
     if v ~= doc[k] then
-        doc.__changed_keys[k] = true -- mark changed (even nil)
-        local lv = doc.__stage[k]
+        doc[K_CHANGED_KEYS][k] = true -- mark changed (even nil)
+        local lv = doc[K_STAGE][k]
         if getmetatable(lv) == ormdoc_type then
-            lv.__parent = false -- remove old value's parent
+            lv[K_PARENT] = false -- remove old value's parent
         end
-        doc.__stage[k] = v -- current value
+        doc[K_STAGE][k] = v -- current value
         mark_dirty(doc)
     end
 end
 
 local function doc_change_recursively(doc, k, v)
-    if v == doc.__stage[k] then
+    if v == doc[K_STAGE][k] then
         return
     end
-    local schema = doc.__schema[k]
+    local schema = doc[K_SCHEMA][k]
     if not schema or not schema._parse_k then
-        doc.__schema:_check_kv(k, v)
+        doc[K_SCHEMA]:_check_kv(k, v)
     end
     local lv
     if getmetatable(v) == ormdoc_type then
-        assert(not v.__parent, "non-root nodes cannot be assigned to other objects")
-        doc.__schema:_check_kv(k, v.__schema)
+        assert(not v[K_PARENT], "non-root nodes cannot be assigned to other objects")
+        doc[K_SCHEMA]:_check_kv(k, v[K_SCHEMA])
         lv = v
     else
         lv = _new_doc(schema, v)
     end
 
-    lv.__parent = doc
+    lv[K_PARENT] = doc
     doc_change_value(doc, k, lv)
-    lv.__all_dirty = true
+    lv[K_ALL_DIRTY] = true
 end
 
 local function doc_change(doc, k, v)
+    if type(k) == "string" and k:sub(1, 2) == "__" then
+        error("reserved orm key prefix '__' at " .. tostring(doc[K_SCHEMA]))
+    end
     -- parse k
-    k = doc.__schema:_parse_k(k)
+    k = doc[K_SCHEMA]:_parse_k(k)
+    if doc[K_SCHEMA].type == "map" and type(k) == "string" then
+        check_bson_key(k, tostring(doc[K_SCHEMA]))
+    end
 
     if type(v) == "table" then
         doc_change_recursively(doc, k, v)
@@ -133,7 +171,7 @@ end
 local function _clone_doc(doc)
     assert(getmetatable(doc) == ormdoc_type, "only suppor orm")
     local init = doc_totable(doc)
-    return _new_doc(doc.__schema, init)
+    return _new_doc(doc[K_SCHEMA], init)
 end
 
 -- refer to table.insert()
@@ -145,10 +183,10 @@ local function doc_insert(doc, index, v)
     end
 
     for i = len, index, -1 do
-        local elem = doc.__stage[i]
-        doc.__stage[i] = nil
+        local elem = doc[K_STAGE][i]
+        doc[K_STAGE][i] = nil
         if getmetatable(elem) == ormdoc_type then
-            elem.__parent = false
+            elem[K_PARENT] = false
         end
         doc[i + 1] = elem
     end
@@ -167,14 +205,14 @@ local function doc_remove(doc, index)
     doc[index] = nil -- trig a clone of doc._lastversion[index] in doc_change()
 
     for i = index + 1, len do
-        local elem = doc.__stage[i]
-        doc.__stage[i] = nil
+        local elem = doc[K_STAGE][i]
+        doc[K_STAGE][i] = nil
         if getmetatable(elem) == ormdoc_type then
-            elem.__parent = false
+            elem[K_PARENT] = false
         end
         doc[i - 1] = elem
     end
-    doc.__changed_keys[len] = true
+    doc[K_CHANGED_KEYS][len] = true
     mark_dirty(doc)
 
     return v
@@ -201,7 +239,7 @@ local function is_skip_next(doc, v)
 end
 
 local function skip_default_next(doc, k)
-    local k1, v1 = next(doc.__stage, k)
+    local k1, v1 = next(doc[K_STAGE], k)
     if k1 == nil then
         return k1, v1
     end
@@ -215,7 +253,7 @@ end
 
 bson_next = function(doc, k)
     if k ~= nil then
-        k = doc.__schema:_parse_k(k)
+        k = doc[K_SCHEMA]:_parse_k(k)
     end
 
     local k1, v1 = skip_default_next(doc, k)
@@ -260,13 +298,6 @@ _new_doc = function(schema, init)
     assert(schema, "need schema")
     assert(getmetatable(init) ~= ormdoc_type, "can not orm")
 
-    local doc_stage = {}
-    setmetatable(doc_stage, {
-        __index = function(t, k)
-            schema:_check_k(k)
-            return rawget(t, k)
-        end,
-    })
     local init_copy = {}
     for k, v in pairs(init or {}) do
         init_copy[k] = v
@@ -275,12 +306,23 @@ _new_doc = function(schema, init)
 
     -- use init addr
     local doc = init or {}
-    doc.__dirty = false
-    doc.__all_dirty = false
-    doc.__parent = false
-    doc.__changed_keys = {}
-    doc.__stage = doc_stage
-    doc.__schema = schema
+    local doc_stage = {}
+    setmetatable(doc_stage, {
+        __index = function(t, k)
+            if k == "__parent" then
+                return doc[K_PARENT]
+            end
+            schema:_check_k(k)
+            return rawget(t, k)
+        end,
+    })
+
+    doc[K_DIRTY] = false
+    doc[K_ALL_DIRTY] = false
+    doc[K_PARENT] = false
+    doc[K_CHANGED_KEYS] = {}
+    doc[K_STAGE] = doc_stage
+    doc[K_SCHEMA] = schema
 
     local mt = {
         __index = doc_stage,
@@ -299,7 +341,7 @@ _new_doc = function(schema, init)
         __insert = doc_insert,
         __remove = doc_remove,
     }
-    if doc.__schema.type == "array" then
+    if doc[K_SCHEMA].type == "array" then
         mt.__len = doc_len
     end
     setmetatable(doc, mt)
@@ -307,7 +349,7 @@ _new_doc = function(schema, init)
     for k, v in pairs(init_copy) do
         if type(v) == "table" then
             if getmetatable(v) == ormdoc_type then
-                if v.__parent then
+                if v[K_PARENT] then
                     v = _clone_doc(v)
                 end
             else
@@ -327,9 +369,9 @@ local function _clear_dirty(doc, watched)
         return
     end
     watched[doc] = true
-    doc.__dirty = false
-    doc.__all_dirty = false
-    doc.__changed_keys = {}
+    doc[K_DIRTY] = false
+    doc[K_ALL_DIRTY] = false
+    doc[K_CHANGED_KEYS] = {}
     for _, v in pairs(doc) do
         if getmetatable(v) == ormdoc_type then
             _clear_dirty(v, watched)
@@ -344,11 +386,11 @@ local function _clear_dirty_marked(doc, watched)
         return
     end
     watched[doc] = true
-    doc.__dirty = false
-    doc.__all_dirty = false
-    doc.__changed_keys = {}
-    for _, v in pairs(doc.__stage) do
-        if getmetatable(v) == ormdoc_type and (v.__dirty or v.__all_dirty) then
+    doc[K_DIRTY] = false
+    doc[K_ALL_DIRTY] = false
+    doc[K_CHANGED_KEYS] = {}
+    for _, v in pairs(doc[K_STAGE]) do
+        if getmetatable(v) == ormdoc_type and (v[K_DIRTY] or v[K_ALL_DIRTY]) then
             _clear_dirty_marked(v, watched)
         end
     end
@@ -380,14 +422,14 @@ local function _clear_dirty_zero_copy(doc, visited)
     end
     visited[doc] = true
 
-    local changed_keys = doc.__changed_keys
-    local stage = doc.__stage
-    doc.__dirty = false
-    doc.__changed_keys = {}
+    local changed_keys = doc[K_CHANGED_KEYS]
+    local stage = doc[K_STAGE]
+    doc[K_DIRTY] = false
+    doc[K_CHANGED_KEYS] = {}
 
     for k, v in pairs(stage) do
         if getmetatable(v) == ormdoc_type then
-            if v.__dirty then
+            if v[K_DIRTY] then
                 _clear_dirty_marked(v, visited)
             elseif changed_keys[k] and not is_skip_next(doc, v) then
                 _clear_dirty_marked(v, visited)
@@ -398,9 +440,9 @@ end
 
 -- 第一阶段只读采集，异常时不破坏任何脏标记，保持原零拷贝引用语义
 local function _collect_mongo(doc, set_map, unset_map, path_array, depth)
-    local changed_keys = doc.__changed_keys
-    local stage = doc.__stage
-    local is_array = doc.__schema.type == "array"
+    local changed_keys = doc[K_CHANGED_KEYS]
+    local stage = doc[K_STAGE]
+    local is_array = doc[K_SCHEMA].type == "array"
 
     for k in next, changed_keys do
         path_array[depth] = is_array and (k - 1) or k
@@ -415,9 +457,9 @@ local function _collect_mongo(doc, set_map, unset_map, path_array, depth)
     end
 
     for k, v in pairs(stage) do
-        if not changed_keys[k] and getmetatable(v) == ormdoc_type and v.__dirty then
+        if not changed_keys[k] and getmetatable(v) == ormdoc_type and v[K_DIRTY] then
             path_array[depth] = is_array and (k - 1) or k
-            if v.__all_dirty then
+            if v[K_ALL_DIRTY] then
                 if not is_skip_next(doc, v) then
                     local key = table.concat(path_array, ".", 1, depth)
                     if set_map[key] == nil then
@@ -435,8 +477,8 @@ end
 -- 导出独立、无元表、BSON 安全的普通 Lua 数据（整数键 map 转为字符串键，校验数组无空洞与嵌套深度）
 local function export_bson(doc, path, depth)
     assert(depth <= MAX_BSON_DEPTH, "BSON nesting depth exceeds maximum limit at " .. path)
-    local schema_type = doc.__schema.type
-    local stage = doc.__stage
+    local schema_type = doc[K_SCHEMA].type
+    local stage = doc[K_STAGE]
 
     if schema_type == "array" then
         local count = 0
@@ -488,9 +530,9 @@ end
 -- plain 模式只读采集：独立普通表快照、整数键 map 转字符串、空容器显式落库、数组整值替换
 local function _collect_mongo_plain(doc, set_map, unset_map, path_array, depth)
     assert(depth <= MAX_BSON_DEPTH, "BSON nesting depth exceeds maximum limit")
-    local changed_keys = doc.__changed_keys
-    local stage = doc.__stage
-    local is_map = doc.__schema.type == "map"
+    local changed_keys = doc[K_CHANGED_KEYS]
+    local stage = doc[K_STAGE]
+    local is_map = doc[K_SCHEMA].type == "map"
 
     for k in next, changed_keys do
         path_array[depth] = is_map and tostring(k) or k
@@ -507,9 +549,9 @@ local function _collect_mongo_plain(doc, set_map, unset_map, path_array, depth)
     end
 
     for k, v in pairs(stage) do
-        if not changed_keys[k] and getmetatable(v) == ormdoc_type and v.__dirty then
+        if not changed_keys[k] and getmetatable(v) == ormdoc_type and v[K_DIRTY] then
             path_array[depth] = is_map and tostring(k) or k
-            if v.__schema.type == "array" or v.__all_dirty then
+            if v[K_SCHEMA].type == "array" or v[K_ALL_DIRTY] then
                 local key = table.concat(path_array, ".", 1, depth)
                 set_map[key] = export_bson(v, key, depth + 1)
             else
@@ -524,9 +566,9 @@ function orm.commit_mongo(doc, opts)
     assert(getmetatable(doc) == ormdoc_type, "only support orm")
     local plain = type(opts) == "table" and opts.plain == true
     if plain then
-        assert(doc.__schema.type ~= "array", "commit_mongo root cannot be an array")
+        assert(doc[K_SCHEMA].type ~= "array", "commit_mongo root cannot be an array")
     end
-    if not doc.__dirty then
+    if not doc[K_DIRTY] then
         return false, {}
     end
 
@@ -560,7 +602,7 @@ function orm.commit_mongo(doc, opts)
 end
 
 function orm.is_dirty(doc)
-    return doc.__dirty
+    return doc[K_DIRTY]
 end
 
 function orm.clone(doc)

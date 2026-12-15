@@ -167,4 +167,73 @@ describe("ORM bugfixes", function()
         assert.are.same({ ["$set"] = { person = {} } }, empty_patch)
         assert.is_nil(getmetatable(empty_patch["$set"].person))
     end)
+
+    it("写入期拦截非法 BSON 键、__ 保留前缀与非法标量值且不污染脏状态或 __parent", function()
+        local person = schema.Person.new({
+            id = 1,
+            name = "hero",
+            phonemap = {},
+            phonemapkv = {},
+        })
+        local phone_node = schema.PhoneNumber.new({ number = "123", type = 1 })
+
+        -- 非法字符串键（空串/内部元数据同名键/__保留前缀/$/./NUL/非法 UTF-8）在写入期即拒绝，且不污染子节点 __parent 与脏传播
+        for _, bad_key in ipairs({
+            "",
+            "__dirty",
+            "__all_dirty",
+            "__parent",
+            "__changed_keys",
+            "__stage",
+            "__schema",
+            "__reserved",
+            "$op",
+            "a.b",
+            "a\0b",
+            "\255",
+        }) do
+            assert.has_error(function()
+                person.phonemap[bad_key] = 1
+            end)
+            assert.has_error(function()
+                person.phonemapkv[bad_key] = phone_node
+            end)
+            assert.is_false(phone_node.__parent)
+        end
+        assert.has_error(function()
+            person["__parent"] = nil
+        end)
+        assert.has_error(function()
+            person["__dirty"] = true
+        end)
+        assert.is_false(orm.is_dirty(person))
+
+        -- 拦截内部保留键后，后续正常写入依然准确向根对象传播脏状态
+        person.phonemap.valid_key = 7
+        assert.is_true(orm.is_dirty(person))
+        orm.clear_dirty(person)
+        assert.is_false(orm.is_dirty(person))
+
+        -- 非法标量（含 NUL 字符串、非法 UTF-8、NaN/Inf）在写入期即拒绝
+        assert.has_error(function()
+            person.name = "\0\10"
+        end)
+        assert.has_error(function()
+            person.name = "mid\0nul"
+        end)
+        assert.has_error(function()
+            person.name = "\255"
+        end)
+        assert.has_error(function()
+            person.id = 0 / 0
+        end)
+        assert.has_error(function()
+            person.id = math.huge
+        end)
+        assert.has_error(function()
+            person.id = -math.huge
+        end)
+
+        assert.is_false(orm.is_dirty(person))
+    end)
 end)

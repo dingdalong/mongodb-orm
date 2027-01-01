@@ -174,6 +174,7 @@ setmetatable(_S["map_integer_Person"], {
         return _S["Person"]
     end,
 })
+_S["map_integer_Person"]._value_schema = _S["Person"]
 _S["map_integer_Person"]._parse_k = parse_k_func(integer)
 _S["map_integer_Person"]._check_k = check_k_func(integer)
 _S["map_integer_Person"]._check_kv = check_kv_func(integer, _S["Person"])
@@ -224,6 +225,7 @@ setmetatable(_S["map_integer_string"], {
         return string
     end,
 })
+_S["map_integer_string"]._value_schema = string
 _S["map_integer_string"]._parse_k = parse_k_func(integer)
 _S["map_integer_string"]._check_k = check_k_func(integer)
 _S["map_integer_string"]._check_kv = check_kv_func(integer, string)
@@ -239,6 +241,7 @@ setmetatable(_S["arr_PhoneNumber"], {
         return _S["PhoneNumber"]
     end,
 })
+_S["arr_PhoneNumber"]._value_schema = _S["PhoneNumber"]
 _S["arr_PhoneNumber"]._parse_k = parse_k_func(integer)
 _S["arr_PhoneNumber"]._check_k = check_k_func(integer)
 _S["arr_PhoneNumber"]._check_kv = check_kv_func(integer, _S["PhoneNumber"])
@@ -254,6 +257,7 @@ setmetatable(_S["map_string_integer"], {
         return integer
     end,
 })
+_S["map_string_integer"]._value_schema = integer
 _S["map_string_integer"]._parse_k = parse_k_func(string)
 _S["map_string_integer"]._check_k = check_k_func(string)
 _S["map_string_integer"]._check_kv = check_kv_func(string, integer)
@@ -269,6 +273,7 @@ setmetatable(_S["map_string_PhoneNumber"], {
         return _S["PhoneNumber"]
     end,
 })
+_S["map_string_PhoneNumber"]._value_schema = _S["PhoneNumber"]
 _S["map_string_PhoneNumber"]._parse_k = parse_k_func(string)
 _S["map_string_PhoneNumber"]._check_k = check_k_func(string)
 _S["map_string_PhoneNumber"]._check_kv = check_kv_func(string, _S["PhoneNumber"])
@@ -325,6 +330,7 @@ setmetatable(_S["map_integer_resource"], {
         return _S["resource"]
     end,
 })
+_S["map_integer_resource"]._value_schema = _S["resource"]
 _S["map_integer_resource"]._parse_k = parse_k_func(integer)
 _S["map_integer_resource"]._check_k = check_k_func(integer)
 _S["map_integer_resource"]._check_kv = check_kv_func(integer, _S["resource"])
@@ -358,6 +364,7 @@ setmetatable(_S["map_string_string"], {
         return string
     end,
 })
+_S["map_string_string"]._value_schema = string
 _S["map_string_string"]._parse_k = parse_k_func(string)
 _S["map_string_string"]._check_k = check_k_func(string)
 _S["map_string_string"]._check_kv = check_kv_func(string, string)
@@ -474,6 +481,7 @@ setmetatable(_S["map_integer_bag"], {
         return _S["bag"]
     end,
 })
+_S["map_integer_bag"]._value_schema = _S["bag"]
 _S["map_integer_bag"]._parse_k = parse_k_func(integer)
 _S["map_integer_bag"]._check_k = check_k_func(integer)
 _S["map_integer_bag"]._check_kv = check_kv_func(integer, _S["bag"])
@@ -506,6 +514,7 @@ setmetatable(_S["map_integer_mail"], {
         return _S["mail"]
     end,
 })
+_S["map_integer_mail"]._value_schema = _S["mail"]
 _S["map_integer_mail"]._parse_k = parse_k_func(integer)
 _S["map_integer_mail"]._check_k = check_k_func(integer)
 _S["map_integer_mail"]._check_kv = check_kv_func(integer, _S["mail"])

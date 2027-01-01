@@ -94,6 +94,10 @@ local function schema_field(schema, k)
     if fields ~= nil then
         return fields[k]
     end
+    local val_schema = rawget(schema, "_value_schema")
+    if val_schema ~= nil then
+        return val_schema
+    end
     return schema[k]
 end
 

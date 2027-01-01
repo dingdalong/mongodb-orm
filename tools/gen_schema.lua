@@ -239,6 +239,7 @@ setmetatable(_S[${obj_q}], {
         return ${value_ref}
     end,
 })
+_S[${obj_q}]._value_schema = ${value_ref}
 _S[${obj_q}]._parse_k = parse_k_func(${key_ref})
 _S[${obj_q}]._check_k = check_k_func(${key_ref})
 _S[${obj_q}]._check_kv = check_kv_func(${key_ref}, ${value_ref})
@@ -256,6 +257,7 @@ setmetatable(_S[${obj_q}], {
         return ${value_ref}
     end,
 })
+_S[${obj_q}]._value_schema = ${value_ref}
 _S[${obj_q}]._parse_k = parse_k_func(integer)
 _S[${obj_q}]._check_k = check_k_func(integer)
 _S[${obj_q}]._check_kv = check_kv_func(integer, ${value_ref})

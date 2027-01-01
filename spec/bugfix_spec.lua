@@ -428,12 +428,44 @@ message BadField {
         assert.is_true(dirty)
         assert.are.same({ ["$set"] = { type = 4 } }, patch)
 
-        -- 3. map / array 元表 __index 不干扰 orm.field_schema（rawget 隔离 _fields）
+        -- 3. map / array 独立通过 _value_schema 获取元素定义，彻底隔绝 type/new/_parse_k/_check_k/_check_kv/_value_schema/_fields 键冲突
         assert.equals("map", schema.map_string_PhoneNumber.type)
-        assert.equals(schema.PhoneNumber, orm.field_schema(schema.map_string_PhoneNumber, "home"))
-        assert.equals(schema.PhoneNumber, orm.field_schema(schema.map_string_PhoneNumber, "_fields"))
+        for _, map_meta_key in ipairs({ "home", "type", "new", "fields", "_fields", "_value_schema", "_parse_k", "_check_k", "_check_kv" }) do
+            assert.equals(schema.PhoneNumber, orm.field_schema(schema.map_string_PhoneNumber, map_meta_key))
+        end
         assert.equals("array", schema.arr_PhoneNumber.type)
         assert.equals(schema.PhoneNumber, orm.field_schema(schema.arr_PhoneNumber, 1))
+
+        -- 实操写入与导出 map["type"] / map["new"] / map["_check_k"] / map["_value_schema"]（含初始化与后续赋值）
+        local p_map = schema.Person.new({
+            id = 2,
+            name = "map_meta_owner",
+            phonemapkv = {
+                type = { number = "100", type = 1 },
+                new = { number = "200", type = 2 },
+            },
+            phonemap = {
+                type = 10,
+                new = 20,
+            },
+        })
+        p_map.phonemapkv["_parse_k"] = { number = "300", type = 3 }
+        p_map.phonemapkv["_value_schema"] = { number = "400", type = 4 }
+        p_map.phonemap["_check_k"] = 30
+        p_map.phonemap["_check_kv"] = 40
+        local exported_map = orm.export(p_map)
+        assert.equals("100", exported_map.phonemapkv.type.number)
+        assert.equals("200", exported_map.phonemapkv.new.number)
+        assert.equals("300", exported_map.phonemapkv._parse_k.number)
+        assert.equals("400", exported_map.phonemapkv._value_schema.number)
+        assert.equals(10, exported_map.phonemap.type)
+        assert.equals(20, exported_map.phonemap.new)
+        assert.equals(30, exported_map.phonemap._check_k)
+        assert.equals(40, exported_map.phonemap._check_kv)
+        local d_map, patch_map = orm.commit_mongo(p_map, { plain = true })
+        assert.is_true(d_map)
+        assert.equals("300", patch_map["$set"]["phonemapkv._parse_k"].number)
+        assert.equals(40, patch_map["$set"]["phonemap._check_kv"])
 
         -- 4. 端到端生成含 type / new / fields / _parse_k / repeated bool 的 proto schema 并正常操作
         local tmp_dir = os.tmpname()
@@ -453,6 +485,7 @@ message MetaItem {
     string _parse_k = 4;
     repeated bool flags = 5;
     map<string, int32> attrs = 6;
+    map<string, bool> bool_flags = 7;
 }
 ]])
         f:close()
@@ -466,12 +499,21 @@ message MetaItem {
             fields = 99,
             _parse_k = "ok",
             flags = { true },
-            attrs = { atk = 10 },
+            attrs = { atk = 10, type = 11, new = 12 },
+            bool_flags = { new = true, type = false },
         })
         assert.equals(7, item.type)
         assert.equals("brand_new", item.new)
         assert.equals(99, item.fields)
         assert.equals("ok", item._parse_k)
+        assert.equals(11, item.attrs.type)
+        assert.equals(12, item.attrs.new)
+        assert.is_true(item.bool_flags.new)
+        assert.is_false(item.bool_flags.type)
+        item.bool_flags["_check_k"] = true
+        item.bool_flags["_value_schema"] = false
+        assert.is_true(item.bool_flags["_check_k"])
+        assert.is_false(item.bool_flags["_value_schema"])
         -- repeated bool 2 参/3 参插入 false 正常支持
         orm.insert(item.flags, false)
         orm.insert(item.flags, 1, false)

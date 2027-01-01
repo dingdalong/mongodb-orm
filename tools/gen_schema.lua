@@ -68,6 +68,8 @@ local head = sformat(
 local schema_base = [[
 local orm = require "orm"
 local tointeger = math.tointeger
+local rawget = rawget
+local tostring = tostring
 local sformat = string.format
 
 local number = setmetatable({
@@ -177,159 +179,198 @@ local function check_kv_func(k_need_tp, v_need_tp)
 end
 
 local function parse_k(self, k)
-    local schema = self[k]
+    local fields = rawget(self, "_fields")
+    local schema = fields and fields[k]
     if not schema then
-        error(sformat("not exist key: %s", k))
+        error(sformat("not exist key: %s", tostring(k)))
     end
     return k
 end
 
 local function check_k(self, k)
-    local schema = self[k]
+    local fields = rawget(self, "_fields")
+    local schema = fields and fields[k]
     if not schema then
-        error(sformat("not exist key: %s", k))
+        error(sformat("not exist key: %s", tostring(k)))
     end
 end
 
 local function check_kv(self, k, v)
-    local schema = self[k]
+    local fields = rawget(self, "_fields")
+    local schema = fields and fields[k]
     if not schema then
-        error(sformat("not exist key: %s", k))
+        error(sformat("not exist key: %s", tostring(k)))
     end
 
     _check_v_tp(v, schema)
 end
 
+local _S = {}
+local _F = {}
 ]]
 
 local defines = {}
 
 local tmpl_message = [[
-setmetatable(${name}, {
+setmetatable(_S[${name_q}], {
     __tostring = function()
         return "schema_${name}"
     end,
 })
 ${fields_str}
-${name}._parse_k = parse_k
-${name}._check_k = check_k
-${name}._check_kv = check_kv
-${name}.new = function(init)
-    return orm.new(${name}, init)
+_S[${name_q}]._parse_k = parse_k
+_S[${name_q}]._check_k = check_k
+_S[${name_q}]._check_kv = check_kv
+_S[${name_q}].new = function(init)
+    return orm.new(_S[${name_q}], init)
 end
-local ${name}_fields = {${fields_list_str}}
-${name}.fields = function()
-    return ${name}_fields
+_F[${name_q}] = {${fields_list_str}}
+_S[${name_q}].fields = function()
+    return _F[${name_q}]
 end
 ]]
 
 local tmpl_map = [[
-setmetatable(map_${kv_type}, {
+setmetatable(_S[${obj_q}], {
     __tostring = function()
-        return "schema_map_${kv_type}"
+        return "schema_${obj_name}"
     end,
     __index = function(t, k)
-        return ${value_type}
+        return ${value_ref}
     end,
 })
-map_${kv_type}._parse_k = parse_k_func(${key_type})
-map_${kv_type}._check_k = check_k_func(${key_type})
-map_${kv_type}._check_kv = check_kv_func(${key_type}, ${value_type})
-map_${kv_type}.new = function(init)
-    return orm.new(map_${kv_type}, init)
+_S[${obj_q}]._parse_k = parse_k_func(${key_ref})
+_S[${obj_q}]._check_k = check_k_func(${key_ref})
+_S[${obj_q}]._check_kv = check_kv_func(${key_ref}, ${value_ref})
+_S[${obj_q}].new = function(init)
+    return orm.new(_S[${obj_q}], init)
 end
 ]]
 
 local tmpl_arr = [[
-setmetatable(arr_${value_type}, {
+setmetatable(_S[${obj_q}], {
     __tostring = function()
-        return "schema_arr_${value_type}"
+        return "schema_${obj_name}"
     end,
     __index = function(t, k)
-        return ${value_type}
+        return ${value_ref}
     end,
 })
-arr_${value_type}._parse_k = parse_k_func(integer)
-arr_${value_type}._check_k = check_k_func(integer)
-arr_${value_type}._check_kv = check_kv_func(integer, ${value_type})
-arr_${value_type}.new = function(init)
-    return orm.new(arr_${value_type}, init)
+_S[${obj_q}]._parse_k = parse_k_func(integer)
+_S[${obj_q}]._check_k = check_k_func(integer)
+_S[${obj_q}]._check_kv = check_kv_func(integer, ${value_ref})
+_S[${obj_q}].new = function(init)
+    return orm.new(_S[${obj_q}], init)
 end
 ]]
 
 local type2name = {
     double = "number",
+    number = "number",
     integer = "integer",
     binary = "string",
     string = "string",
     boolean = "boolean",
 }
 
+local PRIMITIVE_TYPES = {
+    number = true,
+    integer = true,
+    string = true,
+    boolean = true,
+}
+
 local function typename(t)
     return type2name[t] or t
+end
+
+local function typeref(t)
+    local mapped = typename(t)
+    if PRIMITIVE_TYPES[mapped] then
+        return mapped
+    end
+    assert(schema_define[mapped] ~= nil, sformat("unknown schema type <%s>", tostring(t)))
+    return sformat("_S[%q]", mapped)
+end
+
+local function format_export_key(k)
+    if type(k) == "string" and k:match("^[%a_][%w_]*$") then
+        return k
+    end
+    return sformat("[%q]", k)
 end
 
 local returns = {}
 tinsert(returns, "return {")
 
-local forbiden_fields = {
-    ["new"] = true,
-    ["fields"] = true,
-}
 local bodys = {}
 local maps = {}
 local arrs = {}
 local obj_names = {}
 for name, fields in sort_pairs(schema_define) do
-    tinsert(defines, sformat('local %s = { type = "struct" }', name))
-    tinsert(returns, sformat("    %s = %s,", name, name))
+    assert(obj_names[name] == nil, sformat("obj name duplicate <%s>", name))
+    obj_names[name] = true
+    local name_q = sformat("%q", name)
+    tinsert(defines, sformat('_S[%s] = { type = "struct", _fields = {} }', name_q))
+    tinsert(returns, sformat("    %s = _S[%s],", format_export_key(name), name_q))
 
     local fields_line = {}
     local fields_list = {}
     for field_name, field in sort_pairs(fields) do
-        assert(forbiden_fields[field_name] == nil, sformat("forbiden fields <%s.%s>", name, field_name))
         local tp_name = field.type
+        local field_ref
         if tp_name == "map" then
             local key_type = typename(field.key)
             local value_type = typename(field.value)
+            assert(key_type == "integer" or key_type == "string", sformat("unsupported map key type <%s.%s>: %s", name, field_name, tostring(field.key)))
             local kv_type = sformat("%s_%s", key_type, value_type)
+            local obj_name = sformat("map_%s", kv_type)
+            local obj_q = sformat("%q", obj_name)
             if not maps[kv_type] then
                 maps[kv_type] = true
-                local obj_name = sformat("map_%s", kv_type)
                 assert(obj_names[obj_name] == nil, sformat("obj name duplicate <%s>", obj_name))
                 obj_names[obj_name] = true
-                tinsert(bodys, interp(tmpl_map, { key_type = key_type, value_type = value_type, kv_type = kv_type }))
-                tinsert(defines, sformat('local map_%s = { type = "map"}', kv_type))
-                tinsert(returns, sformat("    map_%s = map_%s,", kv_type, kv_type))
+                tinsert(bodys, interp(tmpl_map, {
+                    obj_name = obj_name,
+                    obj_q = obj_q,
+                    key_ref = typeref(field.key),
+                    value_ref = typeref(field.value),
+                }))
+                tinsert(defines, sformat('_S[%s] = { type = "map" }', obj_q))
+                tinsert(returns, sformat("    %s = _S[%s],", format_export_key(obj_name), obj_q))
             end
+            field_ref = sformat("_S[%s]", obj_q)
         elseif tp_name == "array" then
-            local field_type = typename(field.item)
-            if not arrs[field_type] then
-                arrs[field_type] = true
-                local obj_name = sformat("arr_%s", field_type)
+            local item_type = typename(field.item)
+            local obj_name = sformat("arr_%s", item_type)
+            local obj_q = sformat("%q", obj_name)
+            if not arrs[item_type] then
+                arrs[item_type] = true
                 assert(obj_names[obj_name] == nil, sformat("obj name duplicate <%s>", obj_name))
                 obj_names[obj_name] = true
-                tinsert(bodys, interp(tmpl_arr, { value_type = field_type }))
-                tinsert(defines, sformat('local arr_%s = { type = "array" }', field_type))
-                tinsert(returns, sformat("    arr_%s = arr_%s,", field_type, field_type))
+                tinsert(bodys, interp(tmpl_arr, {
+                    obj_name = obj_name,
+                    obj_q = obj_q,
+                    value_ref = typeref(field.item),
+                }))
+                tinsert(defines, sformat('_S[%s] = { type = "array" }', obj_q))
+                tinsert(returns, sformat("    %s = _S[%s],", format_export_key(obj_name), obj_q))
             end
+            field_ref = sformat("_S[%s]", obj_q)
+        else
+            field_ref = typeref(tp_name)
         end
-
-        local field_type = typename(tp_name)
-        if tp_name == "map" then
-            field_type = sformat("map_%s_%s", typename(field.key), typename(field.value))
-        elseif tp_name == "array" then
-            field_type = sformat("arr_%s", typename(field.item))
-        end
-        tinsert(fields_line, sformat("%s.%s = %s", name, field_name, field_type))
+        tinsert(fields_line, sformat("_S[%s]._fields[%q] = %s", name_q, field_name, field_ref))
         tinsert(fields_list, sformat("%q", field_name))
     end
     local fields_str = tconcat(fields_line, "\n")
     local fields_list_str = tconcat(fields_list, ",")
-    local obj_name = name
-    assert(obj_names[obj_name] == nil, sformat("obj name duplicate <%s>", obj_name))
-    obj_names[obj_name] = true
-    tinsert(bodys, interp(tmpl_message, { name = name, fields_str = fields_str, fields_list_str = fields_list_str }))
+    tinsert(bodys, interp(tmpl_message, {
+        name = name,
+        name_q = name_q,
+        fields_str = fields_str,
+        fields_list_str = fields_list_str,
+    }))
 end
 
 tinsert(returns, "}")

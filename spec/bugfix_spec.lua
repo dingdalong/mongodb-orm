@@ -312,4 +312,270 @@ message BadField {
             assert.is_falsy(ok_run, "应拒绝非法 proto case #" .. idx)
         end
     end)
+
+    it("orm.insert 与 orm.remove 校验目标类型、非法下标（含 false）并在校验失败时保持原数组完整无空洞", function()
+        local person = schema.Person.new({
+            id = 1,
+            name = "hero",
+            phone = {
+                { number = "1", type = 1 },
+                { number = "2", type = 2 },
+            },
+            phonemap = { home = 1 },
+        })
+        local p1 = person.phone[1]
+        local p2 = person.phone[2]
+
+        -- 非数组目标必须拒绝
+        assert.has_error(function()
+            orm.insert(person, 1, "x")
+        end)
+        assert.has_error(function()
+            orm.remove(person, 1)
+        end)
+        assert.has_error(function()
+            orm.insert(person.phonemap, 1, 1)
+        end)
+        assert.has_error(function()
+            orm.remove(person.phonemap, 1)
+        end)
+
+        -- 非法下标（0、负数、越界、浮点、字符串、false、nil 值）必须拒绝且不污染原数组与脏状态
+        for _, bad_idx in ipairs({ 0, -1, 3, 1.5, "1", false }) do
+            assert.error_matches(function()
+                orm.remove(person.phone, bad_idx)
+            end, "invalid array remove index")
+        end
+        for _, bad_idx in ipairs({ 0, -1, 4, 1.5, "1", false }) do
+            assert.error_matches(function()
+                orm.insert(person.phone, bad_idx, { number = "x", type = 9 })
+            end, "invalid array insert index")
+        end
+        assert.has_error(function()
+            orm.insert(person.phone)
+        end)
+        assert.has_error(function()
+            orm.insert(person.phone, nil)
+        end)
+        assert.has_error(function()
+            orm.insert(person.phone, 1, nil)
+        end)
+
+        -- 空数组显式传非法下标（含 false 与 0）也必须拒绝，仅省略/nil 时返回 nil
+        local empty_person = schema.Person.new({ id = 2, phone = {} })
+        assert.is_nil(orm.remove(empty_person.phone))
+        assert.is_nil(orm.remove(empty_person.phone, nil))
+        assert.has_error(function()
+            orm.remove(empty_person.phone, false)
+        end)
+        assert.has_error(function()
+            orm.remove(empty_person.phone, 0)
+        end)
+        assert.has_error(function()
+            orm.remove(empty_person.phone, 1)
+        end)
+
+        -- insert 新值校验失败时不得移位或留下空洞，原数组 __parent 与脏状态保持干净
+        local wrong_schema = schema.bag.new({ res_type = 1 })
+        assert.has_error(function()
+            orm.insert(person.phone, 1, wrong_schema)
+        end)
+        assert.is_false(wrong_schema.__parent)
+        assert.has_error(function()
+            orm.insert(person.phone, 1, p1)
+        end)
+        assert.has_error(function()
+            orm.insert(person.phone, 1, { number = 123, type = 1 })
+        end)
+        assert.has_error(function()
+            orm.insert(person.phone, 1, { unknown_field = 1 })
+        end)
+
+        assert.equals(2, #person.phone)
+        assert.equals(p1, person.phone[1])
+        assert.equals(p2, person.phone[2])
+        assert.equals(person.phone, p1.__parent)
+        assert.equals(person.phone, p2.__parent)
+        assert.is_false(orm.is_dirty(person))
+
+        -- 仍可正常 plain 提交
+        person.phone[1].number = "1_ok"
+        local dirty, patch = orm.commit_mongo(person, { plain = true })
+        assert.is_true(dirty)
+        assert.equals("1_ok", patch["$set"]["phone"][1].number)
+    end)
+
+    it("Schema 元数据与业务字段彻底隔离，且 map/array 元表不干扰 field_schema 查询", function()
+        -- 1. 未声明 type/new/fields/_parse_k/_fields 的结构禁止读写这些元字段
+        local person = schema.Person.new({ id = 1, name = "a" })
+        for _, meta_key in ipairs({ "type", "new", "fields", "_fields", "_parse_k", "_check_k", "_check_kv" }) do
+            assert.has_error(function()
+                local _ = person[meta_key]
+            end)
+            assert.has_error(function()
+                person[meta_key] = "struct"
+            end)
+        end
+        assert.is_false(orm.is_dirty(person))
+
+        -- 2. PhoneNumber 含名为 type 的业务字段，其 schema.type 仍为 "struct" 且业务字段正常读写
+        assert.equals("struct", schema.PhoneNumber.type)
+        assert.equals("integer", orm.field_schema(schema.PhoneNumber, "type").type)
+        local phone = schema.PhoneNumber.new({ number = "110", type = 3 })
+        assert.equals(3, phone.type)
+        phone.type = 4
+        local dirty, patch = orm.commit_mongo(phone, { plain = true })
+        assert.is_true(dirty)
+        assert.are.same({ ["$set"] = { type = 4 } }, patch)
+
+        -- 3. map / array 元表 __index 不干扰 orm.field_schema（rawget 隔离 _fields）
+        assert.equals("map", schema.map_string_PhoneNumber.type)
+        assert.equals(schema.PhoneNumber, orm.field_schema(schema.map_string_PhoneNumber, "home"))
+        assert.equals(schema.PhoneNumber, orm.field_schema(schema.map_string_PhoneNumber, "_fields"))
+        assert.equals("array", schema.arr_PhoneNumber.type)
+        assert.equals(schema.PhoneNumber, orm.field_schema(schema.arr_PhoneNumber, 1))
+
+        -- 4. 端到端生成含 type / new / fields / _parse_k / repeated bool 的 proto schema 并正常操作
+        local tmp_dir = os.tmpname()
+        os.remove(tmp_dir)
+        assert(os.execute(string.format('mkdir -p "%s"', tmp_dir)))
+        finally(function()
+            os.execute(string.format('rm -rf "%s"', tmp_dir))
+        end)
+
+        local f = assert(io.open(tmp_dir .. "/meta_fields.proto", "w"))
+        f:write([[
+syntax = "proto3";
+message MetaItem {
+    int32 type = 1;
+    string new = 2;
+    int32 fields = 3;
+    string _parse_k = 4;
+    repeated bool flags = 5;
+    map<string, int32> attrs = 6;
+}
+]])
+        f:close()
+        assert(os.execute(string.format('lua tools/proto2lua.lua "%s/def.lua" "%s" >/dev/null 2>&1', tmp_dir, tmp_dir)))
+        assert(os.execute(string.format('lua tools/gen_schema.lua "%s/schema.lua" "%s/def.lua" >/dev/null 2>&1', tmp_dir, tmp_dir)))
+        local gen = assert(loadfile(tmp_dir .. "/schema.lua", "t"))()
+        assert.equals("struct", gen.MetaItem.type)
+        local item = gen.MetaItem.new({
+            type = 7,
+            new = "brand_new",
+            fields = 99,
+            _parse_k = "ok",
+            flags = { true },
+            attrs = { atk = 10 },
+        })
+        assert.equals(7, item.type)
+        assert.equals("brand_new", item.new)
+        assert.equals(99, item.fields)
+        assert.equals("ok", item._parse_k)
+        -- repeated bool 2 参/3 参插入 false 正常支持
+        orm.insert(item.flags, false)
+        orm.insert(item.flags, 1, false)
+        assert.are.same({ false, true, false }, orm.export(item.flags))
+        local ok_d, ok_p = orm.commit_mongo(item, { plain = true })
+        assert.is_true(ok_d)
+        assert.are.same({ false, true, false }, ok_p["$set"].flags)
+    end)
+
+    it("proto2lua 拦截重复字段名、重复 tag、同/跨文件重名消息、扁平化嵌套重名与非法 map 键类型", function()
+        local tmp_dir = os.tmpname()
+        os.remove(tmp_dir)
+        assert(os.execute(string.format('mkdir -p "%s"', tmp_dir)))
+        finally(function()
+            os.execute(string.format('rm -rf "%s"', tmp_dir))
+        end)
+
+        local dup_cases = {
+            -- 重复字段名
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message DupField {
+    int32 id = 1;
+    string id = 2;
+}
+]],
+            },
+            -- 重复字段 tag
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message DupTag {
+    int32 a = 1;
+    int32 b = 1;
+}
+]],
+            },
+            -- 同文件重名顶层消息
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message SameMsg { int32 a = 1; }
+message SameMsg { int32 b = 1; }
+]],
+            },
+            -- 扁平化嵌套消息重名（先顶层后嵌套）
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message Foo_Bar { int32 a = 1; }
+message Foo {
+    message Bar { int32 b = 1; }
+    int32 x = 1;
+}
+]],
+            },
+            -- 扁平化嵌套消息重名（先嵌套后顶层）
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message Foo {
+    message Bar { int32 b = 1; }
+    int32 x = 1;
+}
+message Foo_Bar { int32 a = 1; }
+]],
+            },
+            -- 跨文件重名消息
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message CrossDup { int32 a = 1; }
+]],
+                ["b.proto"] = [[
+syntax = "proto3";
+message CrossDup { int32 b = 1; }
+]],
+            },
+            -- 非法 map 键类型
+            {
+                ["a.proto"] = [[
+syntax = "proto3";
+message BadMapKey {
+    map<bool, int32> m = 1;
+}
+]],
+            },
+        }
+
+        for idx, files in ipairs(dup_cases) do
+            local case_dir = tmp_dir .. "/dup_" .. idx
+            assert(os.execute(string.format('mkdir -p "%s"', case_dir)))
+            for fname, src in pairs(files) do
+                local fh = assert(io.open(case_dir .. "/" .. fname, "w"))
+                fh:write(src)
+                fh:close()
+            end
+            local ok_run = os.execute(string.format(
+                'lua tools/proto2lua.lua "%s/out.lua" "%s" >/dev/null 2>&1',
+                case_dir,
+                case_dir
+            ))
+            assert.is_falsy(ok_run, "应拒绝非法重名/map 键 case #" .. idx)
+        end
+    end)
 end)

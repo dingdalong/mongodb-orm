@@ -1,9 +1,12 @@
 local next = next
+local select = select
 local setmetatable = setmetatable
 local getmetatable = getmetatable
+local rawget = rawget
 local type = type
 local tostring = tostring
 local table = table
+local math_type = math.type
 local tointeger = math.tointeger
 local mhuge = math.huge
 local utf8_len = utf8 and utf8.len or nil
@@ -86,13 +89,21 @@ local function check_bson_scalar(v, path)
     end
 end
 
+local function schema_field(schema, k)
+    local fields = rawget(schema, "_fields")
+    if fields ~= nil then
+        return fields[k]
+    end
+    return schema[k]
+end
+
 local function doc_change_value(doc, k, v)
     if getmetatable(v) == ormdoc_type then
         doc[K_SCHEMA]:_check_kv(k, v[K_SCHEMA])
     elseif v ~= nil then
         doc[K_SCHEMA]:_check_kv(k, v)
         check_bson_scalar(v, tostring(k))
-        local field_schema = doc[K_SCHEMA][k]
+        local field_schema = schema_field(doc[K_SCHEMA], k)
         if field_schema and field_schema.type == "integer" then
             v = tointeger(v)
         end
@@ -112,8 +123,8 @@ local function doc_change_recursively(doc, k, v)
     if v == doc[K_STAGE][k] then
         return
     end
-    local schema = doc[K_SCHEMA][k]
-    if not schema or not schema._parse_k then
+    local schema = schema_field(doc[K_SCHEMA], k)
+    if not schema or not rawget(schema, "_parse_k") then
         doc[K_SCHEMA]:_check_kv(k, v)
     end
     local lv
@@ -174,12 +185,60 @@ local function _clone_doc(doc)
     return _new_doc(doc[K_SCHEMA], init)
 end
 
+local function is_strict_integer(v)
+    if type(v) ~= "number" then
+        return false
+    end
+    if math_type then
+        return math_type(v) == "integer"
+    end
+    return tointeger(v) ~= nil and v % 1 == 0
+end
+
 -- refer to table.insert()
-local function doc_insert(doc, index, v)
+local function doc_insert(doc, ...)
+    assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    assert(doc[K_SCHEMA].type == "array", "orm.insert only supports array")
+    local argc = select("#", ...)
+    assert(argc == 1 or argc == 2, "orm.insert expects (doc, value) or (doc, index, value)")
+
     local len = doc_len(doc)
-    if v == nil then
-        v = index
+    local index, v
+    if argc == 1 then
         index = len + 1
+        v = select(1, ...)
+    else
+        index, v = select(1, ...)
+        assert(
+            is_strict_integer(index) and index >= 1 and index <= len + 1,
+            "invalid array insert index: " .. tostring(index)
+        )
+    end
+    assert(v ~= nil, "orm.insert value cannot be nil")
+
+    -- 先完成新值校验与子文档构造，避免校验抛错在移位后留下稀疏空洞
+    local prepared
+    if type(v) == "table" then
+        local elem_schema = schema_field(doc[K_SCHEMA], index)
+        if not elem_schema or not rawget(elem_schema, "_parse_k") then
+            doc[K_SCHEMA]:_check_kv(index, v)
+        end
+        if getmetatable(v) == ormdoc_type then
+            assert(not v[K_PARENT], "non-root nodes cannot be assigned to other objects")
+            doc[K_SCHEMA]:_check_kv(index, v[K_SCHEMA])
+            prepared = v
+        else
+            prepared = _new_doc(elem_schema, v)
+        end
+    else
+        doc[K_SCHEMA]:_check_kv(index, v)
+        check_bson_scalar(v, tostring(index))
+        local elem_schema = schema_field(doc[K_SCHEMA], index)
+        if elem_schema and elem_schema.type == "integer" then
+            prepared = tointeger(v)
+        else
+            prepared = v
+        end
     end
 
     for i = len, index, -1 do
@@ -190,16 +249,30 @@ local function doc_insert(doc, index, v)
         end
         doc[i + 1] = elem
     end
-    doc[index] = v
+    doc[index] = prepared
 end
 
 -- refer to table.remove()
-local function doc_remove(doc, index)
+local function doc_remove(doc, ...)
+    assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    assert(doc[K_SCHEMA].type == "array", "orm.remove only supports array")
+    local argc = select("#", ...)
+    assert(argc <= 1, "orm.remove expects (doc) or (doc, index)")
+
     local len = doc_len(doc)
-    if len == 0 then
-        return nil
+    local index
+    if argc == 0 or select(1, ...) == nil then
+        if len == 0 then
+            return nil
+        end
+        index = len
+    else
+        index = select(1, ...)
+        assert(
+            is_strict_integer(index) and index >= 1 and index <= len,
+            "invalid array remove index: " .. tostring(index)
+        )
     end
-    index = index or len
 
     local v = doc[index]
     doc[index] = nil -- trig a clone of doc._lastversion[index] in doc_change()
@@ -353,7 +426,13 @@ _new_doc = function(schema, init)
                     v = _clone_doc(v)
                 end
             else
-                v = _new_doc(schema[k], v)
+                local parsed_k = schema:_parse_k(k)
+                local child_schema = schema_field(schema, parsed_k)
+                assert(child_schema ~= nil, "not exist key: " .. tostring(k))
+                if not rawget(child_schema, "_parse_k") then
+                    schema:_check_kv(parsed_k, v)
+                end
+                v = _new_doc(child_schema, v)
             end
         end
         doc[k] = v
@@ -640,6 +719,7 @@ function orm.reload_schema(old_schema, new_schema)
     end
 end
 
+orm.field_schema = schema_field
 orm.next = doc_next
 orm.unpack = doc_unpack
 orm.concat = doc_concat

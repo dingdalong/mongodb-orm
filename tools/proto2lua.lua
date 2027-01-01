@@ -163,6 +163,17 @@ local UNSUPPORTED_KEYWORDS = {
     option = true,
 }
 
+function ProtoParser:register_message(msg_name, fields)
+    assert(self.messages[msg_name] == nil, "duplicate message name: " .. msg_name)
+    self.messages[msg_name] = fields
+end
+
+local function parse_valid_tag(raw_tag, prefix, stmt)
+    local tag = math.tointeger(raw_tag)
+    assert(tag ~= nil and tag >= 1, "invalid proto field tag in " .. prefix .. ": " .. stmt)
+    return tag
+end
+
 -- 解析单个分号分隔的字段语句，未支持或非法语法显式报错（禁止静默忽略）
 function ProtoParser:parse_field(stmt, prefix)
     stmt = trim(stmt)
@@ -175,32 +186,40 @@ function ProtoParser:parse_field(stmt, prefix)
     local field = {}
 
     -- 解析 map 类型: map<KeyType, ValueType> name = tag
-    local key_type, value_type, name = normalized:match("^map%s*<%s*([%w_]+)%s*,%s*([%w_]+)%s*>%s+([%w_]+)%s*=%s*%d+$")
+    local key_type, value_type, name, raw_tag = normalized:match("^map%s*<%s*([%w_]+)%s*,%s*([%w_]+)%s*>%s+([%w_]+)%s*=%s*(%d+)$")
     if key_type then
         assert(name:sub(1, 2) ~= "__", "reserved orm field prefix '__' in " .. prefix .. ": " .. name)
+        local resolved_key = self:resolve_type(key_type, prefix)
+        assert(
+            resolved_key == "integer" or resolved_key == "string",
+            "unsupported map key type in " .. prefix .. ": " .. stmt
+        )
         field.name = name
+        field.tag = parse_valid_tag(raw_tag, prefix, stmt)
         field.is_map = true
-        field.key_type = self:resolve_type(key_type, prefix)
+        field.key_type = resolved_key
         field.value_type = self:resolve_type(value_type, prefix)
         return field
     end
 
     -- 解析 repeated 类型: repeated Type name = tag
-    local repeated_type, repeated_name = normalized:match("^repeated%s+([%w_]+)%s+([%w_]+)%s*=%s*%d+$")
+    local repeated_type, repeated_name, rep_tag = normalized:match("^repeated%s+([%w_]+)%s+([%w_]+)%s*=%s*(%d+)$")
     if repeated_type then
         assert(not UNSUPPORTED_KEYWORDS[repeated_type], "unsupported proto field in " .. prefix .. ": " .. stmt)
         assert(repeated_name:sub(1, 2) ~= "__", "reserved orm field prefix '__' in " .. prefix .. ": " .. repeated_name)
         field.name = repeated_name
+        field.tag = parse_valid_tag(rep_tag, prefix, stmt)
         field.is_array = true
         field.item_type = self:resolve_type(repeated_type, prefix)
         return field
     end
 
     -- 解析普通字段: Type name = tag
-    local field_type, field_name = normalized:match("^([%w_]+)%s+([%w_]+)%s*=%s*%d+$")
+    local field_type, field_name, scalar_tag = normalized:match("^([%w_]+)%s+([%w_]+)%s*=%s*(%d+)$")
     if field_type and not UNSUPPORTED_KEYWORDS[field_type] then
         assert(field_name:sub(1, 2) ~= "__", "reserved orm field prefix '__' in " .. prefix .. ": " .. field_name)
         field.name = field_name
+        field.tag = parse_valid_tag(scalar_tag, prefix, stmt)
         field.field_type = self:resolve_type(field_type, prefix)
         return field
     end
@@ -211,6 +230,8 @@ end
 -- 解析 message 块（支持嵌套 message、同行多字段与未支持结构显式报错）
 function ProtoParser:parse_message_block(content, start_pos, prefix)
     local fields = {}
+    local seen_names = {}
+    local seen_tags = {}
     local pos = start_pos
     local stmt_start = start_pos
 
@@ -223,7 +244,7 @@ function ProtoParser:parse_message_block(content, start_pos, prefix)
             if nested_name then
                 local nested_prefix = prefix .. "_" .. nested_name
                 local nested_fields, nested_end = self:parse_message_block(content, pos + 1, nested_prefix)
-                self.messages[nested_prefix] = nested_fields
+                self:register_message(nested_prefix, nested_fields)
                 pos = nested_end
                 stmt_start = pos
             else
@@ -233,6 +254,10 @@ function ProtoParser:parse_message_block(content, start_pos, prefix)
             local stmt = trim(content:sub(stmt_start, pos - 1))
             local field = self:parse_field(stmt, prefix)
             if field then
+                assert(not seen_names[field.name], "duplicate field name in " .. prefix .. ": " .. field.name)
+                assert(not seen_tags[field.tag], "duplicate field tag in " .. prefix .. ": " .. tostring(field.tag))
+                seen_names[field.name] = true
+                seen_tags[field.tag] = true
                 table.insert(fields, field)
             end
             pos = pos + 1
@@ -306,7 +331,7 @@ function ProtoParser:parse_file(filepath, base_dir)
         if open_braces == 0 then
             -- 这是顶层 message
             local fields, end_pos = self:parse_message_block(content, msg_end + 1, msg_name)
-            self.messages[msg_name] = fields
+            self:register_message(msg_name, fields)
             pos = end_pos
         else
             pos = msg_end + 1
